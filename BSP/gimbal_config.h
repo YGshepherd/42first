@@ -1,0 +1,9 @@
+#ifndef GIMBAL_CONFIG_H
+#define GIMBAL_CONFIG_H
+
+#define GIMBAL_YAW_LIMIT_CDEG    3000
+#define GIMBAL_PITCH_LIMIT_CDEG  2000
+#define GIMBAL_YAW_SIGN          1
+#define GIMBAL_PITCH_SIGN        1
+
+#endif
