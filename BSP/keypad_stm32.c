@@ -29,6 +29,12 @@ static void keypad_settle(void)
     }
 }
 
+__attribute__((weak)) void keypad_debug_hook(uint8_t raw, uint8_t held)
+{
+    (void)raw;
+    (void)held;
+}
+
 static uint8_t scan_keypad(void)
 {
     for (uint8_t row = 0U; row < 4U; row++)
@@ -93,5 +99,15 @@ void keypad_stm32_poll(uint32_t now_ms)
     {
         held_key = raw;
         keypad_event(raw, now_ms);
+    }
+
+    /* 每秒上报一次扫描结果（`$D` 帧），用于现场判断按键到底有没有被扫到 */
+    {
+        static uint32_t last_debug_ms;
+        if ((uint32_t)(now_ms - last_debug_ms) >= 1000U)
+        {
+            last_debug_ms = now_ms;
+            keypad_debug_hook(raw, held_key);
+        }
     }
 }

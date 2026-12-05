@@ -90,6 +90,40 @@ static void Mission_KeypadTransmit(const uint8_t *data, uint16_t length)
     (void)Mission_UartTransmit(data, length, 10U);
 }
 
+/* 按键调试帧：每秒一帧 `$D,raw,held*XX`。
+ *
+ * 现场排查用——如果一帧都收不到，说明主循环没走到 keypad_stm32_poll
+ * （被 uart_rx_error / gimbal_stop_pending 的提前返回挡住了）；
+ * 如果收得到但 raw 一直是 0，说明扫描在跑，是键盘硬件/接线的问题。
+ * 正常比赛不影响任何逻辑。 */
+void keypad_debug_hook(uint8_t raw, uint8_t held)
+{
+    char buffer[32];
+    uint8_t checksum = 0U;
+    int length;
+    int suffix_length;
+
+    length = snprintf(buffer, sizeof(buffer), "$D,%u,%u",
+                      (unsigned)raw, (unsigned)held);
+    if (length <= 0 || length >= (int)sizeof(buffer))
+    {
+        return;
+    }
+    for (int i = 1; i < length; i++)
+    {
+        checksum ^= (uint8_t)buffer[i];
+    }
+    suffix_length = snprintf(&buffer[length],
+                             sizeof(buffer) - (size_t)length,
+                             "*%02X\r\n", (unsigned)checksum);
+    if (suffix_length <= 0)
+    {
+        return;
+    }
+    (void)Mission_UartTransmit((const uint8_t *)buffer,
+                               (uint16_t)(length + suffix_length), 10U);
+}
+
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART1)
