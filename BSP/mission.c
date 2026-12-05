@@ -39,6 +39,21 @@ static volatile uint8_t uart_rx_error;
 static volatile uint8_t uart_tx_error;
 static uint32_t encoder_request_time;
 static uint8_t encoder_retry_count;
+
+/* 运行期编码器回读，给 `$S` 用。
+ *
+ * 为什么需要：`$S` 原来回的是"上位机刚让我去哪"（指令回显），可上位机本来
+ * 就知道自己发了什么——那两列等于把发出去的数字又抄了一遍，排查不出任何东西。
+ * 真正要看的是"电机到底到哪了"。所以这两个字段改成实测编码器角：
+ * 指令在变、实测不动 = 电机没执行；两者同步 = 一切正常。
+ *
+ * 采样靠主循环每 50 ms 轮流问一根轴（每轴 10 Hz），报文量可以忽略。 */
+static int64_t yaw_position;
+static int64_t pitch_position;
+static uint8_t yaw_position_valid;
+static uint8_t pitch_position_valid;
+static uint32_t encoder_poll_ms;
+static uint8_t encoder_poll_axis;
 static int64_t yaw_boot_position;
 static int64_t pitch_boot_position;
 static uint8_t yaw_enabled;
@@ -167,38 +182,44 @@ static void Mission_HandleEncoderReply(uint32_t id,
                                        const uint8_t data[8])
 {
     int64_t position;
-    uint16_t expected_id;
+    uint8_t decoded = 0U;
 
-    if (gimbal_boot_state == GIMBAL_BOOT_WAIT_YAW)
+    /* 先无条件更新实测位置：运行期轮询到的回帧也要落到这里，
+     * 不能只有自检阶段才认。 */
+    if (id == GIMBAL_YAW_ID &&
+        Motor_DecodeEncoder(GIMBAL_YAW_ID, data, length, &position))
     {
-        expected_id = GIMBAL_YAW_ID;
+        yaw_position = position;
+        yaw_position_valid = 1U;
+        decoded = 1U;
     }
-    else if (gimbal_boot_state == GIMBAL_BOOT_WAIT_PITCH)
+    else if (id == GIMBAL_PITCH_ID &&
+             Motor_DecodeEncoder(GIMBAL_PITCH_ID, data, length, &position))
     {
-        expected_id = GIMBAL_PITCH_ID;
+        pitch_position = position;
+        pitch_position_valid = 1U;
+        decoded = 1U;
     }
-    else
+
+    if (decoded == 0U)
     {
         return;
     }
 
-    if (id != expected_id ||
-        !Motor_DecodeEncoder(expected_id, data, length, &position))
-    {
-        return;
-    }
-
-    if (gimbal_boot_state == GIMBAL_BOOT_WAIT_YAW)
+    /* 自检阶段还要靠这些回帧推进状态机，逻辑和原来完全一致 */
+    if (gimbal_boot_state == GIMBAL_BOOT_WAIT_YAW && id == GIMBAL_YAW_ID)
     {
         yaw_boot_position = position;
         gimbal_boot_state = GIMBAL_BOOT_READ_PITCH;
+        encoder_retry_count = 0U;
     }
-    else
+    else if (gimbal_boot_state == GIMBAL_BOOT_WAIT_PITCH &&
+             id == GIMBAL_PITCH_ID)
     {
         pitch_boot_position = position;
         gimbal_boot_state = GIMBAL_BOOT_READY;
+        encoder_retry_count = 0U;
     }
-    encoder_retry_count = 0U;
 }
 
 /* 上电自检的一步没做成：计数，够次数就判"云台不可用"，
@@ -316,6 +337,80 @@ static int32_t Gimbal_AngleToCounts(int16_t angle_cdeg, int8_t sign)
         return (scaled + 18000L) / 36000L;
     }
     return (scaled - 18000L) / 36000L;
+}
+
+/* Gimbal_AngleToCounts 的逆运算：编码器计数 → 0.01°。
+ * 注意 sign 在反解里要取倒数，±1 的倒数还是它自己，所以直接乘。 */
+static int32_t Gimbal_CountsToCdeg(int64_t delta_counts, int8_t sign)
+{
+    int64_t scaled = (delta_counts * 36000LL) / 16384LL;
+
+    if (sign < 0)
+    {
+        scaled = -scaled;
+    }
+    if (scaled > 30000LL)
+    {
+        scaled = 30000LL;
+    }
+    else if (scaled < -30000LL)
+    {
+        scaled = -30000LL;
+    }
+    return (int32_t)scaled;
+}
+
+/* 实测角度（相对上电零点）。哪根轴还没回读过就填 0，不编造数据。 */
+static void Mission_ActualAngles(int16_t *yaw_cdeg, int16_t *pitch_cdeg)
+{
+    if (yaw_cdeg != NULL)
+    {
+        if (yaw_position_valid != 0U)
+        {
+            *yaw_cdeg = (int16_t)Gimbal_CountsToCdeg(
+                yaw_position - yaw_boot_position, GIMBAL_YAW_SIGN);
+        }
+        else
+        {
+            *yaw_cdeg = 0;
+        }
+    }
+
+    if (pitch_cdeg != NULL)
+    {
+        if (pitch_position_valid != 0U)
+        {
+            *pitch_cdeg = (int16_t)Gimbal_CountsToCdeg(
+                pitch_position - pitch_boot_position, GIMBAL_PITCH_SIGN);
+        }
+        else
+        {
+            *pitch_cdeg = 0;
+        }
+    }
+}
+
+/* 每 50 ms 轮流问一根轴的编码器（每轴 10 Hz）。
+ * 自检阶段不插队：那时状态机自己会发请求，多出来的回帧只会打乱它的超时计数。 */
+static void Mission_EncoderPoll(uint32_t now_ms)
+{
+    uint16_t request_id;
+
+    if (gimbal_boot_state != GIMBAL_BOOT_READY &&
+        gimbal_boot_state != GIMBAL_BOOT_FAILED)
+    {
+        return;
+    }
+
+    if ((uint32_t)(now_ms - encoder_poll_ms) < 50U)
+    {
+        return;
+    }
+    encoder_poll_ms = now_ms;
+
+    request_id = (encoder_poll_axis != 0U) ? GIMBAL_PITCH_ID : GIMBAL_YAW_ID;
+    encoder_poll_axis = (uint8_t)((encoder_poll_axis != 0U) ? 0U : 1U);
+    (void)Motor_RequestEncoder(request_id);
 }
 
 static HAL_StatusTypeDef Gimbal_Apply(const gcode_frame_t *frame)
@@ -508,7 +603,9 @@ void Mission_StatusTick(uint32_t now_ms)
     status_last_tick = now_ms;
 
     vision_get_stats(&stats);
-    vision_get_last_g_angles(&yaw_cdeg, &pitch_cdeg);
+    /* 这里是**实测**编码器角，不是指令回显：上位机本来就不知道自己发了什么吗？
+     * 知道。抄一遍发出去的数字对排查没用，要看的是电机有没有跟上。 */
+    Mission_ActualAngles(&yaw_cdeg, &pitch_cdeg);
     rx_ok = Mission_StatusWireCount(stats.rx_ok);
     rx_err = Mission_StatusWireCount(stats.rx_err);
 
@@ -697,6 +794,9 @@ HAL_StatusTypeDef Mission_Update(uint32_t now_ms)
         (void)Mission_StopGimbal();
         return status;
     }
+
+    /* 自检完成后开始周期回读实测角度，供 `$S` 上报 */
+    Mission_EncoderPoll(now_ms);
 
     while ((frame_type = vision_poll(now_ms)) != FRAME_NONE)
     {
